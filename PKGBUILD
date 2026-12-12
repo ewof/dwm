@@ -7,7 +7,7 @@ url=https://github.com/LukeSmithxyz/dwm
 arch=(i686 x86_64)
 license=(MIT)
 makedepends=(git)
-depends=(freetype2 libx11 libxft)
+depends=(freetype2 libx11 libxft libxi)
 optdepends=(
 	'dmenu: program launcher'
 	'st: terminal emulator')

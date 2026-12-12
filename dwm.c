@@ -39,6 +39,7 @@
 #include <X11/Xresource.h>
 #include <X11/Xutil.h>
 #include <X11/Xresource.h>
+#include <X11/extensions/XInput2.h>
 #ifdef XINERAMA
 #include <X11/extensions/Xinerama.h>
 #endif /* XINERAMA */
@@ -108,6 +109,9 @@ struct Client {
 	unsigned int tags;
 	int isfixed, isfloating, isurgent, neverfocus, oldstate, isfullscreen, isterminal, noswallow, issticky;
 	pid_t pid;
+	unsigned long inputserial;
+	unsigned int inputtags;
+	int inputmonitor;
 	Client *next;
 	Client *snext;
 	Client *swallowing;
@@ -177,7 +181,7 @@ typedef struct {
 } ResourcePref;
 
 /* function declarations */
-static void applyrules(Client *c);
+static void applyrules(Client *c, unsigned int launchtags);
 static int applysizehints(Client *c, int *x, int *y, int *w, int *h, int interact);
 static void arrange(Monitor *m);
 static void arrangemon(Monitor *m);
@@ -215,6 +219,7 @@ static int gettextprop(Window w, Atom atom, char *text, unsigned int size);
 static void grabbuttons(Client *c, int focused);
 static void grabkeys(void);
 static void incnmaster(const Arg *arg);
+static void launchinput(XGenericEventCookie *cookie);
 static void keypress(XEvent *e);
 static void killclient(const Arg *arg);
 static void manage(Window w, XWindowAttributes *wa);
@@ -294,6 +299,7 @@ static int isdescprocess(pid_t p, pid_t c);
 static Client *swallowingclient(Window w);
 static Client *termforwin(const Client *c);
 static pid_t winpid(Window w);
+static unsigned int launchplacement(Client *c);
 
 
 /* variables */
@@ -325,6 +331,9 @@ static void (*handler[LASTEvent]) (XEvent *) = {
 	[UnmapNotify] = unmapnotify
 };
 static Atom wmatom[WMLast], netatom[NetLast];
+static const char launchoriginname[] = "_DWM_LAUNCH_ORIGIN";
+static int xiopcode;
+static unsigned long inputserial;
 static int restart = 0;
 static int running = 1;
 static Cur *cursor[CurLast];
@@ -344,7 +353,7 @@ struct NumTags { char limitexceeded[LENGTH(tags) > 31 ? -1 : 1]; };
 
 /* function implementations */
 void
-applyrules(Client *c)
+applyrules(Client *c, unsigned int launchtags)
 {
 	const char *class, *instance;
 	unsigned int i;
@@ -375,15 +384,19 @@ applyrules(Client *c)
 			}
 
 			for (m = mons; m && m->num != r->monitor; m = m->next);
-			if (m)
+			if (m) {
 				c->mon = m;
+				launchtags = 0;
+			}
 		}
 	}
 	if (ch.res_class)
 		XFree(ch.res_class);
 	if (ch.res_name)
 		XFree(ch.res_name);
-	c->tags = c->tags & TAGMASK ? c->tags & TAGMASK : (c->mon->tagset[c->mon->seltags] & ~SPTAGMASK);
+	c->tags &= TAGMASK;
+	if (!c->tags)
+		c->tags = launchtags ? launchtags : (c->mon->tagset[c->mon->seltags] & ~SPTAGMASK);
 }
 
 int
@@ -1368,6 +1381,7 @@ void
 manage(Window w, XWindowAttributes *wa)
 {
 	Client *c, *t = NULL, *term = NULL;
+	unsigned int launchtags = 0;
 	Window trans = None;
 	XWindowChanges wc;
 
@@ -1387,7 +1401,8 @@ manage(Window w, XWindowAttributes *wa)
 		c->tags = t->tags;
 	} else {
 		c->mon = selmon;
-		applyrules(c);
+		launchtags = launchplacement(c);
+		applyrules(c, launchtags);
 		term = termforwin(c);
 	}
 
@@ -1440,13 +1455,16 @@ manage(Window w, XWindowAttributes *wa)
 		(unsigned char *) &(c->win), 1);
 	XMoveResizeWindow(dpy, c->win, c->x + 2 * sw, c->y, c->w, c->h); /* some windows require this */
 	setclientstate(c, NormalState);
-	if(selmon->sel && selmon->sel->isfullscreen && !c->isfloating)
+	if (c->mon == selmon && ISVISIBLE(c) && selmon->sel
+	&& selmon->sel->isfullscreen && !c->isfloating)
 		setfullscreen(selmon->sel, 0);
-	if (c->mon == selmon)
-		unfocus(selmon->sel, 0);
-	c->mon->sel = c;
+	if (ISVISIBLE(c)) {
+		if (c->mon == selmon)
+			unfocus(selmon->sel, 0);
+		c->mon->sel = c;
+	}
 	XMapWindow(dpy, c->win);
-	if (term)
+	if (term && (!launchtags || (term->mon == c->mon && term->tags == c->tags)))
 		swallow(term, c);
 	arrange(c->mon);
 	focus(NULL);
@@ -1773,9 +1791,12 @@ run(void)
 	XEvent ev;
 	/* main event loop */
 	XSync(dpy, False);
-	while (running && !XNextEvent(dpy, &ev))
-		if (handler[ev.type])
+	while (running && !XNextEvent(dpy, &ev)) {
+		if (ev.type == GenericEvent)
+			launchinput(&ev.xcookie);
+		else if (handler[ev.type])
 			handler[ev.type](&ev); /* call handler */
+	}
 }
 
 void
@@ -1963,7 +1984,9 @@ setmfact(const Arg *arg)
 void
 setup(void)
 {
-	int i;
+	int i, event, error, major = 2, minor = 0;
+	unsigned char inputmask[XIMaskLen(XI_RawButtonPress)] = {0};
+	XIEventMask inputevents = { XIAllMasterDevices, sizeof inputmask, inputmask };
 	XSetWindowAttributes wa;
 	Atom utf8string;
 
@@ -1978,6 +2001,14 @@ setup(void)
 	sw = DisplayWidth(dpy, screen);
 	sh = DisplayHeight(dpy, screen);
 	root = RootWindow(dpy, screen);
+	if (XQueryExtension(dpy, "XInputExtension", &xiopcode, &event, &error)
+	&& XIQueryVersion(dpy, &major, &minor) == Success) {
+		XISetMask(inputmask, XI_RawKeyPress);
+		XISetMask(inputmask, XI_RawButtonPress);
+		XISelectEvents(dpy, root, &inputevents, 1);
+	} else {
+		xiopcode = 0;
+	}
 	drw = drw_create(dpy, screen, root, sw, sh);
 	if (!drw_fontset_create(drw, fonts, LENGTH(fonts)))
 		die("no fonts could be loaded.");
@@ -2117,7 +2148,110 @@ extern char **environ;
 void
 spawn(const Arg *arg)
 {
+	char origin[32];
+
+	snprintf(origin, sizeof origin, "%d %u", selmon->num,
+	         selmon->tagset[selmon->seltags] & ~SPTAGMASK);
+	setenv(launchoriginname, origin, 1);
 	posix_spawnp(NULL, ((char **)arg->v)[0], NULL, NULL, (char **)arg->v, environ);
+	unsetenv(launchoriginname);
+}
+
+static void
+launchinput(XGenericEventCookie *cookie)
+{
+	Client *c = NULL;
+	Monitor *m;
+	Window unused, child;
+	int x, y, wx, wy;
+	unsigned int modifiers;
+
+	if (!xiopcode || cookie->extension != xiopcode)
+		return;
+	if (cookie->evtype == XI_RawKeyPress) {
+		c = selmon->sel;
+	} else if (cookie->evtype == XI_RawButtonPress
+	&& XQueryPointer(dpy, root, &unused, &child, &x, &y, &wx, &wy, &modifiers)) {
+		c = wintoclient(child);
+	}
+	if (!c || !ISVISIBLE(c))
+		return;
+	m = c->mon;
+	if (c->swallowing)
+		c = c->swallowing;
+	c->inputtags = m->tagset[m->seltags] & ~SPTAGMASK;
+	c->inputmonitor = m->num;
+	c->inputserial = ++inputserial;
+}
+
+/* GUI launchers can start children without going through spawn(). */
+static unsigned int
+inputplacement(Client *c)
+{
+	pid_t pid;
+	Monitor *m;
+	Client *source, *candidate, *owner;
+
+	if (!inputserial)
+		return 0;
+	for (pid = c->pid; pid > 1 && pid != getpid(); pid = getparentprocess(pid)) {
+		source = NULL;
+		for (m = mons; m; m = m->next) {
+			for (candidate = m->clients; candidate; candidate = candidate->next) {
+				owner = candidate->swallowing ? candidate->swallowing : candidate;
+				if (owner->pid == pid && owner->inputserial
+				&& (!source || owner->inputserial > source->inputserial))
+					source = owner;
+			}
+		}
+		if (source) {
+			for (m = mons; m && m->num != source->inputmonitor; m = m->next);
+			if (m && source->inputtags) {
+				c->mon = m;
+				return source->inputtags;
+			}
+			break;
+		}
+	}
+	return 0;
+}
+
+unsigned int
+launchplacement(Client *c)
+{
+	unsigned int savedtags = inputplacement(c);
+
+#ifdef __linux__
+	char path[64], *entry = NULL, tail;
+	size_t capacity = 0, namelen = sizeof launchoriginname - 1;
+	int monitor;
+	FILE *env;
+	Monitor *m;
+
+	/* The environment survives launchers that exit before their child maps. */
+	if (savedtags || c->pid <= 0)
+		return savedtags;
+	snprintf(path, sizeof path, "/proc/%ld/environ", (long)c->pid);
+	if (!(env = fopen(path, "r")))
+		return 0;
+	while (getdelim(&entry, &capacity, '\0', env) != -1) {
+		if (strncmp(entry, launchoriginname, namelen) || entry[namelen] != '=')
+			continue;
+		if (sscanf(entry + namelen + 1, "%d %u%c", &monitor, &savedtags, &tail) == 2
+		&& (savedtags &= TAGMASK & ~SPTAGMASK)) {
+			for (m = mons; m && m->num != monitor; m = m->next);
+			if (m) {
+				c->mon = m;
+				break;
+			}
+		}
+		savedtags = 0;
+		break;
+	}
+	free(entry);
+	fclose(env);
+#endif
+	return savedtags;
 }
 
 void
@@ -2600,14 +2734,14 @@ getparentprocess(pid_t p)
 
 #if defined(__linux__)
 	FILE *f;
-	char buf[256];
+	char buf[256], *comm;
 	snprintf(buf, sizeof(buf) - 1, "/proc/%u/stat", (unsigned)p);
 
 	if (!(f = fopen(buf, "r")))
 		return (pid_t)0;
 
-	if (fscanf(f, "%*u %*s %*c %u", (unsigned *)&v) != 1)
-		v = (pid_t)0;
+	if (fgets(buf, sizeof buf, f) && (comm = strrchr(buf, ')')))
+		sscanf(comm + 1, " %*c %u", &v);
 	fclose(f);
 #elif defined(__FreeBSD__)
 	struct kinfo_proc *proc = kinfo_getproc(p);

@@ -24,6 +24,8 @@ I haven't kept `man dwm`/`dwm.1` updated though. PRs welcome on that, lol.
 - [vanitygaps](https://dwm.suckless.org/patches/vanitygaps/): Gaps allowed across all layouts.
 - [swallow patch](https://dwm.suckless.org/patches/swallow/): if a program run from a terminal would make it inoperable, it temporarily takes its place to save space.
 
+On Linux, DWM uses the launch monitor and tags for programs started through its bindings, including dmenu. For graphical launchers, DWM remembers the workspace where you last clicked or typed in the launcher and uses it for windows it can link to that process. Explicit window rules take priority. Launches through unrelated background services use the current workspace when no launch context is available.
+
 
 ## Installation for newbs
 
