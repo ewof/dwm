@@ -26,6 +26,8 @@ I haven't kept `man dwm`/`dwm.1` updated though. PRs welcome on that, lol.
 
 On Linux, DWM uses the launch monitor and tags for programs started through its bindings, including dmenu. For graphical launchers, DWM remembers the workspace where you last clicked or typed in the launcher and uses it for windows it can link to that process. Explicit window rules take priority. Launches through unrelated background services use the current workspace when no launch context is available.
 
+A launch from an empty workspace can also place a new window created by an already-running app. DWM matches each direct command or dmenu selection by executable name against the window class or instance. Pending requests are tracked separately and expire after 30 seconds.
+
 
 ## Installation for newbs
 

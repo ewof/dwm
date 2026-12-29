@@ -20,6 +20,7 @@
  *
  * To understand everything else, start reading main().
  */
+#include <ctype.h>
 #include <errno.h>
 #include <locale.h>
 #include <signal.h>
@@ -27,6 +28,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <time.h>
 #include <unistd.h>
 #include <spawn.h>
 #include <sys/types.h>
@@ -231,6 +234,7 @@ static void movemouse(const Arg *arg);
 static Client *nexttiled(Client *c);
 static void pop(Client *c);
 static void propertynotify(XEvent *e);
+static void readlaunchrequests(void);
 static void pushstack(const Arg *arg);
 static void quit(const Arg *arg);
 static Monitor *recttomon(int x, int y, int w, int h);
@@ -332,6 +336,18 @@ static void (*handler[LASTEvent]) (XEvent *) = {
 };
 static Atom wmatom[WMLast], netatom[NetLast];
 static const char launchoriginname[] = "_DWM_LAUNCH_ORIGIN";
+typedef struct {
+	char command[128];
+	time_t started;
+	unsigned int tags;
+	int monitor;
+} LaunchRequest;
+
+static LaunchRequest emptylaunches[16];
+static unsigned int nextemptylaunch;
+static const char launchrequestname[] = "_DWM_LAUNCH_REQUEST";
+static Atom launchrequestatom;
+static const char *dwmargv0;
 static int xiopcode;
 static unsigned long inputserial;
 static int restart = 0;
@@ -1632,6 +1648,9 @@ propertynotify(XEvent *e)
 
 	if ((ev->window == root) && (ev->atom == XA_WM_NAME)) {
 		updatestatus();
+	} else if (ev->window == root && ev->atom == launchrequestatom
+	&& ev->state == PropertyNewValue) {
+		readlaunchrequests();
 	} else if (ev->state == PropertyDelete) {
 		return; /* ignore */
 	} else if ((c = wintoclient(ev->window))) {
@@ -2001,6 +2020,8 @@ setup(void)
 	sw = DisplayWidth(dpy, screen);
 	sh = DisplayHeight(dpy, screen);
 	root = RootWindow(dpy, screen);
+	launchrequestatom = XInternAtom(dpy, launchrequestname, False);
+	XDeleteProperty(dpy, root, launchrequestatom);
 	if (XQueryExtension(dpy, "XInputExtension", &xiopcode, &event, &error)
 	&& XIQueryVersion(dpy, &major, &minor) == Success) {
 		XISetMask(inputmask, XI_RawKeyPress);
@@ -2145,15 +2166,107 @@ sigchld(int unused)
 
 extern char **environ;
 
+static void
+rememberlaunch(LaunchRequest request)
+{
+	request.started = time(NULL);
+	emptylaunches[nextemptylaunch++ % LENGTH(emptylaunches)] = request;
+}
+
+static void
+readlaunchrequests(void)
+{
+	Atom type;
+	int format;
+	unsigned long length, remaining, offset;
+	unsigned char *data = NULL;
+	LaunchRequest request;
+
+	if (XGetWindowProperty(dpy, root, launchrequestatom, 0, 1024, True,
+	                       launchrequestatom, &type, &format, &length,
+	                       &remaining, &data) == Success && type == launchrequestatom
+	&& format == 8) {
+		for (offset = 0; offset + sizeof request <= length; offset += sizeof request) {
+			memcpy(&request, data + offset, sizeof request);
+			request.command[sizeof request.command - 1] = '\0';
+			if (request.command[0] && (request.tags &= TAGMASK & ~SPTAGMASK))
+				rememberlaunch(request);
+		}
+		if (remaining)
+			XDeleteProperty(dpy, root, launchrequestatom);
+	}
+	if (data)
+		XFree(data);
+}
+
+static int
+rundmenu(int empty)
+{
+	LaunchRequest request = {0};
+	const char *origin = getenv(launchoriginname);
+	const char *shell = getenv("SHELL");
+	char *line = NULL, *word, *end, *slash;
+	size_t size = 0;
+	ssize_t length;
+	FILE *menu;
+	Display *display;
+	Atom property;
+
+	if (!(menu = popen("dmenu_path | dmenu", "r")))
+		return EXIT_FAILURE;
+	length = getline(&line, &size, menu);
+	pclose(menu);
+	if (length <= 0) {
+		free(line);
+		return EXIT_SUCCESS;
+	}
+	word = line + strspn(line, " \t");
+	end = word + strcspn(word, " \t\r\n");
+	for (slash = word; slash < end; slash++)
+		if (*slash == '/')
+			word = slash + 1;
+	if (empty && end > word && (size_t)(end - word) < sizeof request.command
+	&& origin && sscanf(origin, "%d %u", &request.monitor, &request.tags) == 2
+	&& (display = XOpenDisplay(NULL))) {
+		memcpy(request.command, word, end - word);
+		property = XInternAtom(display, launchrequestname, False);
+		XChangeProperty(display, DefaultRootWindow(display), property, property,
+		                8, PropModeAppend, (unsigned char *)&request, sizeof request);
+		XCloseDisplay(display);
+	}
+	if (!shell || !*shell)
+		shell = "/bin/sh";
+	execlp(shell, shell, "-c", line, (char *)NULL);
+	die("dwm: cannot start %s:", shell);
+	return EXIT_FAILURE;
+}
+
 void
 spawn(const Arg *arg)
 {
+	char **argv = (char **)arg->v;
 	char origin[32];
+	LaunchRequest request = { .monitor = selmon->num,
+	                          .tags = selmon->tagset[selmon->seltags] & ~SPTAGMASK };
+	Client *c;
+	const char *name;
+	int empty;
 
-	snprintf(origin, sizeof origin, "%d %u", selmon->num,
-	         selmon->tagset[selmon->seltags] & ~SPTAGMASK);
+	for (c = selmon->clients; c && !ISVISIBLE(c); c = c->next);
+	empty = !c && request.tags;
+	snprintf(origin, sizeof origin, "%d %u", request.monitor, request.tags);
 	setenv(launchoriginname, origin, 1);
-	posix_spawnp(NULL, ((char **)arg->v)[0], NULL, NULL, (char **)arg->v, environ);
+	if (!strcmp(argv[0], "dmenu_run") && !argv[1]) {
+		char *menuargv[] = { (char *)dwmargv0, empty ? "--dmenu-empty" : "--dmenu", NULL };
+		posix_spawnp(NULL, menuargv[0], NULL, NULL, menuargv, environ);
+	} else if (posix_spawnp(NULL, argv[0], NULL, NULL, argv, environ) == 0 && empty) {
+		name = strrchr(argv[0], '/');
+		name = name ? name + 1 : argv[0];
+		if (strlen(name) < sizeof request.command) {
+			strcpy(request.command, name);
+			rememberlaunch(request);
+		}
+	}
 	unsetenv(launchoriginname);
 }
 
@@ -2216,10 +2329,77 @@ inputplacement(Client *c)
 	return 0;
 }
 
+/* Match common spelling differences such as discord-canary and discordcanary. */
+static int
+launchclassmatches(const char *command, const char *class)
+{
+	if (!class)
+		return 0;
+	for (;;) {
+		command += strspn(command, "-_");
+		class += strspn(class, "-_");
+		if (tolower((unsigned char)*command) != tolower((unsigned char)*class))
+			return 0;
+		if (!*command)
+			return 1;
+		command++;
+		class++;
+	}
+}
+
+/* Single-instance apps may map a window in the old process after an IPC request. */
+static unsigned int
+emptylaunchplacement(Client *c)
+{
+	Monitor *m;
+	Client *other;
+	XClassHint hint = { NULL, NULL };
+	LaunchRequest *request;
+	unsigned int tags = 0, i;
+	time_t now = time(NULL);
+
+	if (!nextemptylaunch || c->pid <= 0)
+		return 0;
+	for (m = mons; m; m = m->next) {
+		for (other = m->clients; other; other = other->next)
+			if ((other->swallowing ? other->swallowing->pid : other->pid) == c->pid)
+				break;
+		if (other)
+			break;
+	}
+	if (!m || !XGetClassHint(dpy, c->win, &hint))
+		return 0;
+
+	for (i = 0; i < LENGTH(emptylaunches); i++) {
+		request = &emptylaunches[(nextemptylaunch + i) % LENGTH(emptylaunches)];
+		if (!request->command[0] || difftime(now, request->started) > 30)
+			continue;
+		if (!launchclassmatches(request->command, hint.res_class)
+		&& !launchclassmatches(request->command, hint.res_name))
+			continue;
+		request->command[0] = '\0';
+		for (m = mons; m && m->num != request->monitor; m = m->next);
+		if (m) {
+			c->mon = m;
+			tags = request->tags;
+			break;
+		}
+	}
+	if (hint.res_class)
+		XFree(hint.res_class);
+	if (hint.res_name)
+		XFree(hint.res_name);
+	return tags;
+}
+
 unsigned int
 launchplacement(Client *c)
 {
-	unsigned int savedtags = inputplacement(c);
+	unsigned int savedtags = emptylaunchplacement(c);
+
+	if (savedtags)
+		return savedtags;
+	savedtags = inputplacement(c);
 
 #ifdef __linux__
 	char path[64], *entry = NULL, tail;
@@ -2946,6 +3126,9 @@ load_xresources(void)
 int
 main(int argc, char *argv[])
 {
+	dwmargv0 = argv[0];
+	if (argc == 2 && (!strcmp("--dmenu", argv[1]) || !strcmp("--dmenu-empty", argv[1])))
+		return rundmenu(!strcmp("--dmenu-empty", argv[1]));
 	if (argc == 2 && !strcmp("-v", argv[1]))
 		die("dwm-"VERSION);
 	else if (argc != 1)
