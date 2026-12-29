@@ -112,6 +112,7 @@ struct Client {
 	unsigned int tags;
 	int isfixed, isfloating, isurgent, neverfocus, oldstate, isfullscreen, isterminal, noswallow, issticky;
 	pid_t pid;
+	char launchid[48];
 	unsigned long inputserial;
 	unsigned int inputtags;
 	int inputmonitor;
@@ -349,7 +350,7 @@ static const char launchrequestname[] = "_DWM_LAUNCH_REQUEST";
 static Atom launchrequestatom;
 static const char *dwmargv0;
 static int xiopcode;
-static unsigned long inputserial;
+static unsigned long inputserial, spawnserial;
 static int restart = 0;
 static int running = 1;
 static Cur *cursor[CurLast];
@@ -2245,7 +2246,7 @@ void
 spawn(const Arg *arg)
 {
 	char **argv = (char **)arg->v;
-	char origin[32];
+	char origin[96];
 	LaunchRequest request = { .monitor = selmon->num,
 	                          .tags = selmon->tagset[selmon->seltags] & ~SPTAGMASK };
 	Client *c;
@@ -2254,7 +2255,8 @@ spawn(const Arg *arg)
 
 	for (c = selmon->clients; c && !ISVISIBLE(c); c = c->next);
 	empty = !c && request.tags;
-	snprintf(origin, sizeof origin, "%d %u", request.monitor, request.tags);
+	snprintf(origin, sizeof origin, "%d %u %ld-%lu", request.monitor, request.tags,
+	         (long)getpid(), ++spawnserial);
 	setenv(launchoriginname, origin, 1);
 	if (!strcmp(argv[0], "dmenu_run") && !argv[1]) {
 		char *menuargv[] = { (char *)dwmargv0, empty ? "--dmenu-empty" : "--dmenu", NULL };
@@ -2297,33 +2299,45 @@ launchinput(XGenericEventCookie *cookie)
 	c->inputserial = ++inputserial;
 }
 
+static Client *
+inputsource(pid_t pid, const char *launchid)
+{
+	Monitor *m;
+	Client *source = NULL, *candidate, *owner;
+
+	for (m = mons; m; m = m->next) {
+		for (candidate = m->clients; candidate; candidate = candidate->next) {
+			owner = candidate->swallowing ? candidate->swallowing : candidate;
+			if (owner->inputserial && (!source || owner->inputserial > source->inputserial)
+			&& (launchid ? !strcmp(owner->launchid, launchid) : owner->pid == pid))
+				source = owner;
+		}
+	}
+	return source;
+}
+
 /* GUI launchers can start children without going through spawn(). */
 static unsigned int
 inputplacement(Client *c)
 {
 	pid_t pid;
 	Monitor *m;
-	Client *source, *candidate, *owner;
+	Client *source = NULL;
 
 	if (!inputserial)
 		return 0;
-	for (pid = c->pid; pid > 1 && pid != getpid(); pid = getparentprocess(pid)) {
-		source = NULL;
-		for (m = mons; m; m = m->next) {
-			for (candidate = m->clients; candidate; candidate = candidate->next) {
-				owner = candidate->swallowing ? candidate->swallowing : candidate;
-				if (owner->pid == pid && owner->inputserial
-				&& (!source || owner->inputserial > source->inputserial))
-					source = owner;
-			}
-		}
-		if (source) {
-			for (m = mons; m && m->num != source->inputmonitor; m = m->next);
-			if (m && source->inputtags) {
-				c->mon = m;
-				return source->inputtags;
-			}
+	for (pid = c->pid; pid > 1 && pid != getpid(); pid = getparentprocess(pid))
+		if ((source = inputsource(pid, NULL)))
 			break;
+
+	/* A detached child can retain the launch ID after losing its parent. */
+	if (!source && c->launchid[0])
+		source = inputsource(0, c->launchid);
+	if (source && source->inputtags) {
+		for (m = mons; m && m->num != source->inputmonitor; m = m->next);
+		if (m) {
+			c->mon = m;
+			return source->inputtags;
 		}
 	}
 	return 0;
@@ -2349,13 +2363,14 @@ launchclassmatches(const char *command, const char *class)
 
 /* Single-instance apps may map a window in the old process after an IPC request. */
 static unsigned int
-emptylaunchplacement(Client *c)
+emptylaunchplacement(Client *c, unsigned int origin, int originmonitor)
 {
 	Monitor *m;
 	Client *other;
 	XClassHint hint = { NULL, NULL };
 	LaunchRequest *request;
 	unsigned int tags = 0, i;
+	int existing;
 	time_t now = time(NULL);
 
 	if (!nextemptylaunch || c->pid <= 0)
@@ -2367,17 +2382,22 @@ emptylaunchplacement(Client *c)
 		if (other)
 			break;
 	}
-	if (!m || !XGetClassHint(dpy, c->win, &hint))
+	existing = m != NULL;
+	if ((!existing && !origin) || !XGetClassHint(dpy, c->win, &hint))
 		return 0;
 
 	for (i = 0; i < LENGTH(emptylaunches); i++) {
 		request = &emptylaunches[(nextemptylaunch + i) % LENGTH(emptylaunches)];
 		if (!request->command[0] || difftime(now, request->started) > 30)
 			continue;
+		if (!existing && (request->tags != origin || request->monitor != originmonitor))
+			continue;
 		if (!launchclassmatches(request->command, hint.res_class)
 		&& !launchclassmatches(request->command, hint.res_name))
 			continue;
 		request->command[0] = '\0';
+		if (!existing)
+			break;
 		for (m = mons; m && m->num != request->monitor; m = m->next);
 		if (m) {
 			c->mon = m;
@@ -2392,46 +2412,54 @@ emptylaunchplacement(Client *c)
 	return tags;
 }
 
-unsigned int
-launchplacement(Client *c)
+static unsigned int
+readlaunchorigin(Client *c, int *monitor)
 {
-	unsigned int savedtags = emptylaunchplacement(c);
-
-	if (savedtags)
-		return savedtags;
-	savedtags = inputplacement(c);
-
+	unsigned int savedtags = 0;
 #ifdef __linux__
-	char path[64], *entry = NULL, tail;
+	char path[64], *entry = NULL;
 	size_t capacity = 0, namelen = sizeof launchoriginname - 1;
-	int monitor;
 	FILE *env;
-	Monitor *m;
 
-	/* The environment survives launchers that exit before their child maps. */
-	if (savedtags || c->pid <= 0)
-		return savedtags;
+	if (c->pid <= 0)
+		return 0;
 	snprintf(path, sizeof path, "/proc/%ld/environ", (long)c->pid);
 	if (!(env = fopen(path, "r")))
 		return 0;
 	while (getdelim(&entry, &capacity, '\0', env) != -1) {
 		if (strncmp(entry, launchoriginname, namelen) || entry[namelen] != '=')
 			continue;
-		if (sscanf(entry + namelen + 1, "%d %u%c", &monitor, &savedtags, &tail) == 2
-		&& (savedtags &= TAGMASK & ~SPTAGMASK)) {
-			for (m = mons; m && m->num != monitor; m = m->next);
-			if (m) {
-				c->mon = m;
-				break;
-			}
-		}
-		savedtags = 0;
+		if (sscanf(entry + namelen + 1, "%d %u %47s",
+		           monitor, &savedtags, c->launchid) < 2)
+			savedtags = 0;
 		break;
 	}
 	free(entry);
 	fclose(env);
 #endif
-	return savedtags;
+	return savedtags & TAGMASK & ~SPTAGMASK;
+}
+
+unsigned int
+launchplacement(Client *c)
+{
+	int monitor = -1;
+	unsigned int origin = readlaunchorigin(c, &monitor);
+	unsigned int tags = emptylaunchplacement(c, origin, monitor);
+	Monitor *m;
+
+	if (tags)
+		return tags;
+	if ((tags = inputplacement(c)))
+		return tags;
+	if (origin) {
+		for (m = mons; m && m->num != monitor; m = m->next);
+		if (m) {
+			c->mon = m;
+			return origin;
+		}
+	}
+	return 0;
 }
 
 void
